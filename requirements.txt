@@ -1,7 +1,6 @@
-ultralytics
-PyMuPDF
-pillow
 streamlit
+ultralytics-opencv-headless
 opencv-python-headless
 numpy
-pyyaml
+pillow
+pymupdf
