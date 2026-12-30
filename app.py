@@ -16,6 +16,7 @@ st.write("Bhavani Xerox")
 # 🧠 Check and load your private custom trained AI brain
 MODEL_PATH = "best.pt"
 
+
 @st.cache_resource
 def load_custom_model():
     if not os.path.exists(MODEL_PATH):
@@ -23,7 +24,9 @@ def load_custom_model():
         return None
     return YOLO(MODEL_PATH)
 
+
 custom_ai_model = load_custom_model()
+
 
 def order_points_obb(pts):
     """Consistent 4-point grouping allocation (top-left, top-right, bottom-right, bottom-left)"""
@@ -41,6 +44,7 @@ def order_points_obb(pts):
     rect[0], rect[1], rect[2], rect[3] = tl, tr, br, bl
     return rect
 
+
 def crop_document_with_v4_ai_hd(cv_image_input):
     """
     Tracks document edges using your custom AI brain, processes GrabCut boundary
@@ -48,7 +52,7 @@ def crop_document_with_v4_ai_hd(cv_image_input):
     """
     if custom_ai_model is None:
         return Image.fromarray(cv2.cvtColor(cv_image_input, cv2.COLOR_BGR2RGB))
-        
+
     orig_cv = cv_image_input.copy()
     h_orig, w_orig = cv_image_input.shape[:2]
 
@@ -57,7 +61,7 @@ def crop_document_with_v4_ai_hd(cv_image_input):
 
     for result in results:
         if result.obb is not None and len(result.obb.xyxyxyxy) > 0:
-            raw_pts = result.obb.xyxyxyxy.cpu().numpy()  
+            raw_pts = result.obb.xyxyxyxy.cpu().numpy()
             first_doc_pts = raw_pts[0]
             doc_points = first_doc_pts.reshape(4, 2)
             break
@@ -91,7 +95,7 @@ def crop_document_with_v4_ai_hd(cv_image_input):
         else:
             center = np.mean(rect, axis=0)
             for i in range(4):
-                rect[i] = center + (rect[i] - center) * 1.03  
+                rect[i] = center + (rect[i] - center) * 1.03
 
     rect = rect.reshape(4, 2)
     tl, tr, br, bl = rect[0], rect[1], rect[2], rect[3]
@@ -104,9 +108,8 @@ def crop_document_with_v4_ai_hd(cv_image_input):
     height_b = np.linalg.norm(tl - bl)
     max_height = int(max(height_a, height_b))
 
-    x_zero, y_zero = 0, 0
     dst = np.array([
-        [x_zero, y_zero],
+        [0, 0],
         [max_width - 1, 0],
         [max_width - 1, max_height - 1],
         [0, max_height - 1]
@@ -118,93 +121,109 @@ def crop_document_with_v4_ai_hd(cv_image_input):
     return Image.fromarray(cv2.cvtColor(warped_result, cv2.COLOR_BGR2RGB))
 
 
+def process_files(files):
+    """Crops every page, showing a progress bar. Returns (data, file_name, mime_type)."""
+    progress_bar = st.progress(0, text="Counting pages...")
+
+    total_pages = 0
+    for file in files:
+        if file.name.lower().endswith(".pdf"):
+            with fitz.open(stream=file.getvalue(), filetype="pdf") as doc:
+                total_pages += len(doc)
+        else:
+            total_pages += 1
+
+    pages_done = []
+    input_is_pdf = False
+    base_name = "scanned_output"
+
+    def update_progress():
+        done = len(pages_done)
+        percent = int(done * 100 / total_pages)
+        progress_bar.progress(percent, text=f"{percent}% ({done} of {total_pages} pages done)")
+
+    update_progress()
+
+    for file in files:
+        base_name = os.path.splitext(file.name)[0]
+
+        if file.name.lower().endswith(".pdf"):
+            input_is_pdf = True
+            with fitz.open(stream=file.getvalue(), filetype="pdf") as pdf_document:
+                for page in pdf_document:
+                    pixmap = page.get_pixmap(dpi=150)
+                    image_data = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+                    cv_img = cv2.cvtColor(np.array(image_data), cv2.COLOR_RGB2BGR)
+                    pages_done.append(crop_document_with_v4_ai_hd(cv_img))
+                    update_progress()
+        else:
+            file_bytes = np.frombuffer(file.getvalue(), dtype=np.uint8)
+            cv_img = cv2.imdecode(file_bytes, 1)
+            if cv_img is None:
+                st.error(f"Could not read {file.name}. Please upload it again.")
+                st.stop()
+            pages_done.append(crop_document_with_v4_ai_hd(cv_img))
+            update_progress()
+
+    progress_bar.progress(100, text="Preparing your download...")
+
+    # ROUTE 1: Single image gets packaged back as an ultra-sharp JPG
+    if len(pages_done) == 1 and not input_is_pdf:
+        img_buffer = io.BytesIO()
+        pages_done[0].save(img_buffer, format="JPEG", quality=100, subsampling=0)
+        return img_buffer.getvalue(), f"perfect_crop_{base_name}.jpg", "image/jpeg"
+
+    # ROUTE 2 & 3: Bulk photos or PDFs compile into a unified print PDF
+    pdf_compiler = fitz.open()
+    for pil_page in pages_done:
+        img_buffer = io.BytesIO()
+        pil_page.save(img_buffer, format="JPEG", quality=98)
+        with fitz.open(stream=img_buffer.getvalue(), filetype="jpeg") as img_doc:
+            with fitz.open("pdf", img_doc.convert_to_pdf()) as page_pdf:
+                pdf_compiler.insert_pdf(page_pdf)
+
+    pdf_output_buffer = io.BytesIO()
+    pdf_compiler.save(pdf_output_buffer)
+    pdf_compiler.close()
+    return pdf_output_buffer.getvalue(), f"cropped_bundle_{base_name}.pdf", "application/pdf"
+
+
 # 📤 File Upload Tray Manager Panel
 uploaded_files = st.file_uploader(
-    "Upload image files or PDF documents here:", 
-    type=["png", "jpg", "jpeg", "pdf","jfif"], 
+    "Upload image files or PDF documents here:",
+    type=["png", "jpg", "jpeg", "pdf", "jfif"],
     accept_multiple_files=True
 )
 
 if uploaded_files:
-    # We use Streamlit session state to manage variables across button triggers cleanly
-    if 'processed_data' not in st.session_state:
+    # Forget the old result whenever the uploaded files change
+    file_key = tuple(f.file_id for f in uploaded_files)
+    if st.session_state.get("file_key") != file_key:
+        st.session_state.file_key = file_key
         st.session_state.processed_data = None
-        st.session_state.output_name = ""
-        st.session_state.mime_type = ""
 
-    # Phase A: User clicks "Clip Crop" to process the files quietly in the background
+    # Phase A: User clicks "Clip Crop" to process the files
     if st.session_state.processed_data is None:
-        if st.button("✂️ Clip Crop", type="primary", use_container_width=True):
-            with st.spinner("AI Processing files... Please wait..."):
-                processed_images_cache = []
-                input_is_pdf = False
-                base_name = "scanned_output"
-
-                for file in uploaded_files:
-                    base_name = os.path.splitext(file.name)[0]
-                    
-                    if file.name.lower().endswith(".pdf"):
-                        input_is_pdf = True
-                        pdf_bytes = file.read()
-                        pdf_document = fitz.open(stream=pdf_bytes, filetype="pdf")
-                        
-                        for page_idx in range(len(pdf_document)):
-                            page = pdf_document[page_idx]
-                            pixmap = page.get_pixmap(dpi=150)
-                            image_data = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
-                            cv_img = cv2.cvtColor(np.array(image_data), cv2.COLOR_RGB2BGR)
-                            
-                            cropped_pil = crop_document_with_v4_ai_hd(cv_img)
-                            processed_images_cache.append(cropped_pil)
-                        pdf_document.close()
-                    else:
-                        file_bytes = np.asarray(bytearray(file.read()), dtype=np.uint8)
-                        cv_img = cv2.imdecode(file_bytes, 1)
-                        cropped_pil = crop_document_with_v4_ai_hd(cv_img)
-                        processed_images_cache.append(cropped_pil)
-
-                if len(processed_images_cache) > 0:
-                    # ROUTE 1: Single image gets packaged back as an ultra-sharp JPG
-                    if len(processed_images_cache) == 1 and not input_is_pdf:
-                        img_buffer = io.BytesIO()
-                        processed_images_cache[0].save(img_buffer, format="JPEG", quality=100, subsampling=0)
-                        st.session_state.processed_data = img_buffer.getvalue()
-                        st.session_state.output_name = f"perfect_crop_{base_name}.jpg"
-                        st.session_state.mime_type = "image/jpeg"
-                    
-                    # ROUTE 2 & 3: Bulk photos or PDFs compile into a unified print PDF
-                    else:
-                        pdf_compiler = fitz.open()
-                        for pil_page in processed_images_cache:
-                            img_buffer = io.BytesIO()
-                            pil_page.save(img_buffer, format="JPEG", quality=98)
-                            img_buffer.seek(0)
-                            
-                            page_pdf_bytes = fitz.open("pdf", fitz.open(stream=img_buffer.getvalue(), filetype="jpeg").convert_to_pdf())
-                            pdf_compiler.insert_pdf(page_pdf_bytes)
-                            
-                        pdf_output_buffer = io.BytesIO()
-                        pdf_compiler.save(pdf_output_buffer)
-                        pdf_compiler.close()
-                        
-                        st.session_state.processed_data = pdf_output_buffer.getvalue()
-                        st.session_state.output_name = f"cropped_bundle_{base_name}.pdf"
-                        st.session_state.mime_type = "application/pdf"
+        if st.button("✂️ Clip Crop", type="primary", width="stretch"):
+            data, output_name, mime_type = process_files(uploaded_files)
+            st.session_state.processed_data = data
+            st.session_state.output_name = output_name
+            st.session_state.mime_type = mime_type
             st.rerun()
 
-    # Phase B: Once processing completes, show the native download button instantly
+    # Phase B: Once processing completes, show the download button
     else:
-        st.success(f"🎉 Custom AI crop optimization complete!")
+        st.success("🎉 Custom AI crop optimization complete!")
         st.download_button(
-            label=f"✂️⬇️ Download Document ",
+            label="✂️⬇️ Download Document",
             data=st.session_state.processed_data,
             file_name=st.session_state.output_name,
             mime=st.session_state.mime_type,
             type="primary",
-            use_container_width=True
+            width="stretch"
         )
-        
-        # Simple reset button to allow scanning a new document batch
-        if st.button("🔄 Scan Another Document", use_container_width=True):
+
+        # Reset button to allow scanning a new document batch
+        if st.button("🔄 Scan Another Document", width="stretch"):
             st.session_state.processed_data = None
             st.rerun()
